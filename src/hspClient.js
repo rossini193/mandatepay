@@ -22,6 +22,12 @@ export class MockHspGateway {
   async submitMandate({ mandate, signature }) {
     if (!signature) throw new Error('gateway: missing wallet signature');
     if (Date.now() > mandate.expiresAt) throw new Error('gateway: mandate expired');
+    if (this.settled.has(mandate.id)) {
+      // Replay protection: a signed mandate settles exactly once. A second
+      // submission of the same mandate id is rejected, never re-settled,
+      // so no duplicate receipt can ever be issued for it.
+      throw new Error('gateway: mandate already settled (replay rejected)');
+    }
     const txHash = `0x${sha256Hex(`mock-tx:${mandate.id}:${mandate.nonce}`)}`;
     const receipt = {
       mandateId: mandate.id,
@@ -41,9 +47,12 @@ export class MockHspGateway {
 }
 
 export class HttpHspGateway {
-  constructor({ baseUrl, apiKey }) {
-    this.baseUrl = baseUrl;
-    this.apiKey = apiKey;
+  constructor({ baseUrl, apiKey } = {}) {
+    // Endpoint/auth are NOT yet confirmed from the HSP manual; env vars let
+    // the operator pre-stage them without code changes. submitMandate still
+    // refuses to run until the manual's paths + auth are wired deliberately.
+    this.baseUrl = baseUrl ?? process.env.HSP_GATEWAY_URL ?? null;
+    this.apiKey = apiKey ?? process.env.HSP_API_KEY ?? null;
   }
 
   async submitMandate() {

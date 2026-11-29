@@ -5,16 +5,41 @@
 //
 // The mandate carries a policy snapshot hash so a later auditor can prove
 // WHICH policy authorised this payment, not just that a signature exists.
+//
+// Amount convention: ALL amounts in this codebase are integer smallest
+// units (BigInt) — for USDT/USDC-style tokens that is 6 decimals, so
+// 12 USDT === 12_000_000n. Floats are rejected at the boundary so a
+// rounding error can never become a payment error.
 
 import { createHash, randomUUID } from 'node:crypto';
 
 export const HSK_CHAIN_IDS = { testnet: 133, mainnet: 177 };
 
-function canonical(obj) {
-  // Deterministic JSON: sorted keys, no whitespace.
+/** Decimals of the settlement token (USDT/USDC-style). */
+export const TOKEN_DECIMALS = 6;
+
+/** Convert a whole-unit amount (e.g. 12 or "12") to BigInt smallest units. */
+export function toBaseUnits(whole) {
+  const n = typeof whole === 'bigint' ? whole : BigInt(whole);
+  return n * 10n ** BigInt(TOKEN_DECIMALS);
+}
+
+/** Format BigInt smallest units back to a whole-unit decimal string. */
+export function formatUnits(base) {
+  const f = 10n ** BigInt(TOKEN_DECIMALS);
+  const whole = base / f;
+  const frac = base % f;
+  if (frac === 0n) return whole.toString();
+  return `${whole}.${frac.toString().padStart(TOKEN_DECIMALS, '0').replace(/0+$/, '')}`;
+}
+
+export function canonicalJson(obj) {
+  // Deterministic JSON: sorted keys, no whitespace. BigInts are encoded
+  // as their decimal string so amounts hash unambiguously.
+  if (typeof obj === 'bigint') return JSON.stringify(obj.toString());
   if (obj === null || typeof obj !== 'object') return JSON.stringify(obj);
-  if (Array.isArray(obj)) return `[${obj.map(canonical).join(',')}]`;
-  return `{${Object.keys(obj).sort().map((k) => `${JSON.stringify(k)}:${canonical(obj[k])}`).join(',')}}`;
+  if (Array.isArray(obj)) return `[${obj.map(canonicalJson).join(',')}]`;
+  return `{${Object.keys(obj).sort().map((k) => `${JSON.stringify(k)}:${canonicalJson(obj[k])}`).join(',')}}`;
 }
 
 export function sha256Hex(data) {
@@ -24,18 +49,21 @@ export function sha256Hex(data) {
 /**
  * Build a Payment Mandate from a payee's payment terms.
  *
- * @param {object} terms          payee-supplied payment terms
- * @param {string} terms.payee    payee agent wallet address
- * @param {number} terms.amount   amount in `currency` units
- * @param {string} terms.currency e.g. "USDT"
- * @param {string} terms.memo     what the payment is for (invoice ref)
- * @param {string} payer          payer agent wallet address
+ * @param {object} terms            payee-supplied payment terms
+ * @param {string} terms.payee      payee agent wallet address
+ * @param {bigint} terms.amount     amount in smallest units (see toBaseUnits)
+ * @param {string} terms.currency   e.g. "USDT"
+ * @param {string} terms.memo       what the payment is for (invoice ref)
+ * @param {string} payer            payer agent wallet address
  * @param {object} opts
- * @param {number} [opts.ttlSec]  mandate time-to-live
- * @param {number} [opts.chainId] HSK chain id (133 testnet default)
+ * @param {number} [opts.ttlSec]    mandate time-to-live
+ * @param {number} [opts.chainId]   HSK chain id (133 testnet default)
  * @param {string} [opts.policyHash] hash of the authorising policy snapshot
  */
 export function buildMandate(terms, payer, opts = {}) {
+  if (typeof terms.amount !== 'bigint') {
+    throw new TypeError('mandate amount must be a BigInt in smallest units (use toBaseUnits)');
+  }
   const now = Date.now();
   const mandate = {
     id: randomUUID(),
@@ -51,10 +79,10 @@ export function buildMandate(terms, payer, opts = {}) {
     policyHash: opts.policyHash ?? null,
     nonce: randomUUID(),
   };
-  mandate.termsHash = sha256Hex(canonical({
+  mandate.termsHash = sha256Hex(canonicalJson({
     payee: mandate.payee, amount: mandate.amount, currency: mandate.currency, memo: mandate.memo,
   }));
-  mandate.digest = sha256Hex(canonical(mandateCore(mandate)));
+  mandate.digest = sha256Hex(canonicalJson(mandateCore(mandate)));
   return mandate;
 }
 
@@ -88,7 +116,7 @@ export function toTypedData(mandate) {
       id: mandate.id,
       payer: mandate.payer,
       payee: mandate.payee,
-      amount: String(Math.round(mandate.amount * 1e6)), // 6-dec base units, USDT-style
+      amount: mandate.amount.toString(), // already integer smallest units
       currency: mandate.currency,
       termsHash: `0x${mandate.termsHash}`,
       expiresAt: Math.floor(mandate.expiresAt / 1000),
